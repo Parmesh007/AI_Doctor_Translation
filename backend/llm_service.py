@@ -70,7 +70,7 @@ def _new_chat(system: str) -> LlmChat:
     ).with_model("gemini", GEMINI_MODEL)
 
 
-async def _send_with_retry(chat: LlmChat, msg: UserMessage, *, attempts: int = 5, base: int = 6) -> str:
+async def _send_with_retry(chat: LlmChat, msg: UserMessage, *, attempts: int = 3, base: int = 3) -> str:
     for i in range(attempts):
         try:
             return await chat.send_message(msg)
@@ -84,7 +84,7 @@ async def _send_with_retry(chat: LlmChat, msg: UserMessage, *, attempts: int = 5
                 raise
             if not (transient or quota):
                 raise
-            wait = min(base * (2 ** i), 45)
+            wait = min(base * (2 ** i), 12)
             logger.warning("LLM transient/quota error, retry %s/%s after %ss: %s", i + 1, attempts, wait, err[:200])
             await asyncio.sleep(wait)
     raise RuntimeError("unreachable")

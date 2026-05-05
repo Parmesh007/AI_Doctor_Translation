@@ -11,9 +11,9 @@ export default function BeforeAfterStrip({ rx, language }) {
     return (
         <Card
             className="rounded-2xl p-4"
-            data-testid="before-after"
+            data-testid="before-after-strip"
         >
-            <Tabs value={tab} onValueChange={setTab}>
+            <Tabs value={tab} onValueChange={setTab} data-testid="before-after">
                 <TabsList className="grid w-full grid-cols-2">
                     <TabsTrigger
                         value="before"

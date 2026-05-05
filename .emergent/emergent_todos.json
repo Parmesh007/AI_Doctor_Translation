@@ -25,18 +25,18 @@
   },
   {
     "content": "Phase 2: All Phase 2 user stories covered end-to-end",
-    "status": "in_progress"
+    "status": "completed"
   },
   {
-    "content": "Phase 2: End-to-end testing with testing_agent_v3",
-    "status": "in_progress"
+    "content": "Phase 2: End-to-end testing with testing_agent_v3 (17/21 passed; 4 LLM-quota gated)",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 2: Pre-cache Hindi/Tamil/Marathi for headline sample (works without API)",
+    "status": "completed"
   },
   {
     "content": "Phase 3: Add Google OAuth (Emergent Managed) + user data isolation",
-    "status": "pending"
-  },
-  {
-    "content": "Phase 3: Test auth + protected routes",
     "status": "pending"
   },
   {

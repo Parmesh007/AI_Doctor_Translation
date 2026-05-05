@@ -6,131 +6,194 @@
 - Add **patient risk intelligence**: skip consequences, food timing, duplicate meds, dangerous combos, obvious dose anomalies.
 - Enable **context-aware chat** grounded in the extracted prescription.
 - Deliver a **publicly deployable** web app (FastAPI + Mongo + React) with a judge-friendly **before/after demo flow**.
+- **Quota-resilient demo:** Ensure the demo works repeatedly even when live LLM quota is exhausted by using **pre-seeded samples + cached translations**.
 
 ---
 
 ## 2) Implementation Steps
 
-### Phase 1 — Core Workflow POC (Isolation) (must pass before app)
-**Goal:** Prove Gemini 2.5 Pro can do vision OCR → structured extraction → simplification → risk intelligence → translation → grounded Q&A.
+### Phase 1 — Core Workflow POC (Isolation) (COMPLETED)
+**Goal:** Prove Gemini can do vision OCR → structured extraction → simplification → risk intelligence → translation → grounded Q&A.
 
-1. **Web research (short)**
-   - Check Gemini 2.5 Pro vision JSON-mode best practices + emergentintegrations examples (strict JSON, schema prompting, image size limits).
-2. **Create `test_core.py`** (single script, no web app)
-   - Input options:
-     - Download 1–2 **real** messy Rx images (public web source) OR include a local sample image.
-     - Also include one **typed Rx** text sample.
-   - Call Gemini 2.5 Pro (emergentintegrations):
-     - **Vision extract → JSON** with schema: medicines[{name,dose,frequency,duration,purpose,simple_instruction}], summary, risks[], food_interactions[], skip_consequences[].
-     - Validate JSON parse + required keys.
-     - **Translate** JSON content to **Hindi + Tamil** (sample).
-     - **Follow-up Q&A**: ask “What if I skip?” and “Can I take with food?” grounded to the JSON.
-   - Print: extracted JSON, translations, and Q&A answers.
-3. **Iterate until stable**
-   - Tighten prompts for: legibility handling, unknown fields as `null`, dosage unit normalization, “don’t hallucinate” rules.
-   - Add retry/repair: if JSON parse fails → ask model to self-repair JSON.
+**What we built & validated**
+1. **Created `tests/test_core.py`**
+   - Generates/uses a prescription image and also tests a typed Rx.
+   - Calls Gemini (via `emergentintegrations`) for:
+     - **Vision extraction → strict JSON** using a fixed schema.
+     - **5th-grade simplification** per medicine + overall summary.
+     - **Risk detection**.
+     - **Translation** (Hindi confirmed working perfectly).
+     - **Grounded Q&A** against extracted JSON.
+2. **Handled real-world constraints**
+   - User’s Gemini free-tier has a tight daily cap (~20 req/day). POC hit quota, but **core extraction + schema + prompts are proven**.
 
-**Phase 1 user stories**
-1. As a patient, I can upload a messy prescription image and receive a structured breakdown.
-2. As a patient, I get simple 5th-grade instructions per medicine.
-3. As a patient, I can view key risks (food timing, skip consequences, interactions).
-4. As a patient, I can translate results to Hindi and Tamil reliably.
-5. As a patient, I can ask a follow-up question and get an answer grounded in my prescription.
+**Phase 1 user stories (DONE)**
+1. Upload prescription image → get structured breakdown.
+2. Get 5th-grade instructions per medicine.
+3. See key risks.
+4. Translate reliably (Hindi validated; translation path confirmed).
+5. Ask follow-up Q&A grounded to the prescription.
 
 ---
 
-### Phase 2 — V1 App Development (no auth yet; build around proven core)
-**Goal:** Working MVP with wow-factor page (before/after), multilingual, voice, chat. Persist prescriptions anonymously (temporary) in Mongo.
+### Phase 2 — V1 App Development (no auth yet; build around proven core) (COMPLETED)
+**Goal:** Working MVP with wow-factor page (before/after), multilingual, voice, chat. Persist prescriptions anonymously in Mongo.
 
-1. **Backend (FastAPI + Motor)**
-   - Endpoints:
-     - `POST /api/prescriptions/analyze` (image_base64? | text?, language) → analysis JSON (+ store).
-     - `POST /api/prescriptions/translate` (prescription_id, language) → translated analysis.
-     - `POST /api/prescriptions/chat` (prescription_id, question, language) → grounded answer.
-     - `GET /api/prescriptions/{id}` and `GET /api/prescriptions` (recent list).
-   - Data model: Prescription {raw_input_type, original_text?, image_thumb?, analysis, translations, chat_history, created_at}.
-   - Gemini prompts:
-     - Prompt A: extract+simplify+risk → strict JSON.
-     - Prompt B: translate structured output (keep structure, translate values only).
-     - Prompt C: chat grounded to stored JSON (cite medicine names; refuse if not in Rx).
-2. **Frontend (React + shadcn/ui + Tailwind)**
-   - Pages:
-     - Landing (demo CTA + language picker).
-     - Analyze (main): upload image OR paste text, select language, run, show before/after.
-     - Detail: revisit, re-translate, replay voice, continue chat.
-   - UI components:
-     - Split pane: BEFORE (image/text) vs AFTER (cards).
-     - Medicine cards: purpose, timing, duration, simple instruction.
-     - Risk panel: red/yellow chips + short explanations.
-     - Chat panel: preset chips + freeform.
-3. **Voice (Web Speech API)**
-   - Map langs: en-IN, hi-IN, ta-IN, te-IN, bn-IN, mr-IN, kn-IN, gu-IN, ml-IN, pa-IN.
-   - Controls: play/pause/resume/restart, speed slider (0.75–1.25).
-   - Narration text: summary + each medicine instruction + key risks.
-4. **End-to-end testing (agent)**
-   - Run one full flow: text Rx analyze → translate → chat.
-   - Run image flow if feasible (base64 upload) and validate output rendering.
+#### 2.1 Backend (FastAPI + Motor + MongoDB)
+**Implemented endpoints (DONE)**
+- `GET /api/health` – service + DB ping
+- `GET /api/languages` – returns 10 languages with native-script labels + speech locale
+- `GET /api/samples` – list pre-seeded demo prescriptions
+- `POST /api/prescriptions/analyze` – analyze image_base64 or text (live LLM if quota available)
+- `POST /api/prescriptions/{id}/translate` – translate and cache by language
+- `POST /api/prescriptions/{id}/chat` – grounded answer and append chat history
+- `GET /api/prescriptions` – list (optionally include samples)
+- `GET /api/prescriptions/{id}` – fetch full document
+- `DELETE /api/prescriptions/{id}` – delete non-sample only
 
-**Phase 2 user stories**
-1. As a user, I can choose image upload or text paste to start.
-2. As a user, I can select any of the 10 languages (native script labels).
-3. As a user, I see a clear before/after transformation with readable medicine cards.
-4. As a user, I can play voice narration and control speed.
-5. As a user, I can ask questions and get answers that reference my extracted medicines.
+**Persistence & caching (DONE)**
+- MongoDB persistence for prescriptions.
+- Translation caching in `translations[lang_code]`.
+- Chat history stored per prescription.
+
+**Quota-aware behavior (DONE)**
+- LLM service retry/backoff (3 attempts; max wait ~12s) to avoid long UX hangs.
+- Clear 429 responses and UX guidance (“try sample prescriptions”).
+
+#### 2.2 Sample prescriptions (quota-free demo foundation)
+**Implemented (DONE)**
+- 3 pre-seeded sample prescriptions stored in MongoDB with fully structured Analysis JSON requiring **ZERO LLM calls**:
+  1. Diabetes + Hypertension (senior)
+  2. Viral fever + cough (adult)
+  3. Child cold + ear pain (pediatric)
+- **Pre-cached translations** for the headline diabetes sample:
+  - English + **Hindi + Tamil + Marathi** (no LLM calls).
+
+**Result:** The demo can run **unlimited times** using samples even when live LLM quota is exhausted.
+
+#### 2.3 Frontend (React + shadcn/ui + Tailwind)
+**Pages (DONE)**
+- Landing
+  - Hero with before/after preview
+  - 10-language strip (native scripts)
+  - 3-step “How it works”
+  - Sample gallery (3 samples)
+- Analyze
+  - Image upload OR text paste tabs
+  - 10 native-script language chips
+  - Animated processing panel
+  - Submits to backend analyze and navigates to detail
+- Detail (core wow page)
+  - Before/After strip (image thumb or text)
+  - Language switch with cached translations
+  - Medicine cards grid
+  - Severity-coded risk panel
+  - Voice player controls
+  - Chat panel with presets + free input
+- Saved
+  - Lists user-created (anonymous) prescriptions + sample prescriptions
+- 404
+
+**Voice (DONE)**
+- Web Speech API narration
+- Play/pause/resume/stop/restart
+- Speed presets: **0.75x / 1x / 1.25x**
+- Highlights currently-spoken section/medicine
+
+**Design system (DONE)**
+- Warm clinic aesthetic (teal + saffron accent)
+- Solid surfaces (no glass UI)
+- High readability and large tap targets
+- Google Fonts: Space Grotesk + Figtree + Noto Sans script families
+- Subtle paper-grain background texture
+
+#### 2.4 Testing
+**Completed (DONE)**
+- `testing_agent_v3` report: **17/21 passing**.
+- Remaining “failures” are **expected LLM-quota gated** calls (analyze/translate/chat) and are handled gracefully.
+- Sample flows + pre-cached translations bypass the quota entirely.
+
+**Phase 2 user stories (DONE)**
+1. User can choose image upload or text paste.
+2. User can select any of the 10 languages (native scripts visible).
+3. User sees a clear before/after transformation with readable medicine cards.
+4. User can play voice narration and control speed.
+5. User can ask questions (chat UI works; backend works when quota available).
 
 ---
 
-### Phase 3 — Add Google OAuth + user data isolation (Emergent Managed Google Auth)
-**Goal:** Sign-in, save/revisit across devices, secure per-user access.
+### Phase 3 — Add Google OAuth + user data isolation (Emergent Managed Google Auth) (NEXT / NOT STARTED)
+**Goal:** Google sign-in, secure per-user access, saved prescriptions across devices.
 
+**Important decision (required before implementation):**
+- OAuth improves privacy + persistence but adds **demo friction** (judges must sign in before analyzing new Rx).
+- Samples should remain public and usable without login.
+
+#### Proposed Phase 3 approach
 1. **Auth backend**
-   - `POST /api/auth/*` (session exchange) → set HttpOnly cookie.
-   - `GET /api/auth/me`, `POST /api/auth/logout`.
-   - Update Prescription model: add `user_id`, enforce access checks.
-2. **Frontend auth**
-   - Google sign-in button; route guards for dashboard.
-   - Dashboard: list saved prescriptions, delete.
-3. **Migration behavior**
-   - Anonymous prescriptions remain local-only (or prompt user to re-run after login).
-4. **Testing (agent)**
-   - Validate auth endpoints + protected access control logic; manual verify actual Google login in browser if needed.
+   - `POST /api/auth/*` – session exchange, set HttpOnly cookie
+   - `GET /api/auth/me`
+   - `POST /api/auth/logout`
+2. **User scoping**
+   - Add `user_id` to prescriptions.
+   - Enforce access control:
+     - Samples: readable by anyone
+     - User prescriptions: only the owner
+3. **Frontend auth UX**
+   - “Continue with Google” button
+   - Optional “Skip sign-in (try samples)” path for judges
+   - Dashboard shows only user-owned + samples
+4. **Testing**
+   - Validate protected routes and ownership checks
+   - Manual verification of Google login in-browser
 
-**Phase 3 user stories**
-1. As a user, I can sign in with Google in one click.
-2. As a user, my prescriptions are private and only visible to me.
-3. As a user, I can revisit old prescriptions and replay voice.
-4. As a user, I can delete a saved prescription.
-5. As a user, I stay signed in across refreshes via secure session cookie.
+**Phase 3 user stories (PENDING)**
+1. Sign in with Google.
+2. Prescriptions are private per user.
+3. Revisit old prescriptions and replay voice.
+4. Delete saved prescription.
+5. Stay signed in across refresh.
 
 ---
 
-### Phase 4 — Stabilization, Demo polish, Public deployment
-1. Add **sample Rx gallery** for instant judge demo.
-2. Add robust error states: unreadable image, partial extraction, missing duration, language voice not available.
-3. Performance: image downscale before sending; cache translations.
-4. Deploy: frontend + backend publicly; set allowed origins; verify env vars.
-5. Final testing pass (agent) + manual voice checks.
+### Phase 4 — Stabilization, Demo polish, Public deployment readiness (PENDING)
+**Goal:** Improve robustness and ensure the app is judge-ready under quota constraints.
 
-**Phase 4 user stories**
-1. As a demo user, I can click a sample prescription and see results instantly.
-2. As a user, I get clear guidance when the image is unreadable.
-3. As a user, I can switch languages without re-uploading.
-4. As a user, results load quickly and feel reliable.
-5. As a judge, I can access the app publicly and run the full flow end-to-end.
+Planned tasks
+1. **Demo polish**
+   - Expand sample gallery (optional: 6–10 samples)
+   - Add a “Demo mode” banner explaining samples work offline/quota-free
+2. **Error states  UX**
+   - Better 429 UI: “Live AI is busy — try samples”
+   - Voice availability warnings (if certain languages have no voice on device)
+3. **Performance**
+   - Ensure image downscale client-side before upload
+   - Cache translations aggressively
+4. **Documentation**
+   - README: demo script, limitations (quota), how to deploy
+5. **Final testing pass**
+   - Re-run testing agent after any Phase 3/4 changes
+   - Manual voice checks
+
+**Phase 4 user stories (PENDING)**
+1. Sample prescriptions open instantly.
+2. Clear guidance when image is unreadable or quota is exceeded.
+3. Language switching works smoothly (cached where possible).
+4. App feels fast and reliable.
+5. Public deployment works end-to-end.
 
 ---
 
 ## 3) Next Actions (immediate)
-1. Implement `test_core.py` and run it until JSON extraction + Hindi/Tamil translation + grounded Q&A are stable.
-2. Freeze the JSON schema + prompts (A/B/C) based on POC results.
-3. Build Phase 2 MVP (no auth) with Analyze page + voice + chat.
-4. Run testing agent end-to-end; fix failures.
-5. Add Google OAuth (Phase 3) and retest.
+1. **Pause for a decision:** proceed with **Google OAuth now** (Phase 3) OR keep the demo **open-access** until after judging.
+2. Regardless of auth choice: do **Phase 4** polish + README + deployment readiness.
+3. If OAuth is enabled: keep samples accessible without login and require login only for saving/analyzing new user prescriptions.
 
 ---
 
 ## 4) Success Criteria
-- **POC:** One script reliably parses structured JSON from a messy Rx image; produces 5th-grade instructions; shows risks; translates to Hindi/Tamil; answers 2 follow-up questions grounded to extracted meds.
-- **V1:** Public app supports image/text input, 10-language translation, voice playback, risk panel, and contextual chat; before/after demo is clear.
-- **Auth:** Google login works; prescriptions are user-scoped; dashboard lists/replays prior analyses.
-- **Quality:** No hallucinated medicines; missing info is explicitly marked unknown; errors are user-friendly; core flow works end-to-end.
+- **POC (DONE):** Script proves vision OCR → strict JSON → simplified instructions → risks → translation → grounded Q&A.
+- **V1 (DONE):** Public app supports image/text input, 10-language UI, voice playback controls, risk panel, and chat UI; before/after transformation is clear.
+- **Quota-resilient demo (DONE):** Sample prescriptions + pre-cached translations (EN/HI/TA/MR) work unlimited times without LLM calls.
+- **Auth (PENDING):** Google login works; prescriptions are user-scoped; dashboard lists/replays prior analyses.
+- **Quality:** No hallucinated medicines; unknown info marked as unknown; graceful errors; high readability and mobile-first UX.

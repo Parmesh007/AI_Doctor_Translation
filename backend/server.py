@@ -32,6 +32,7 @@ from llm_service import (  # noqa: E402
 )
 from models import AnalyzeRequest, ChatRequest, TranslateRequest  # noqa: E402
 from sample_data import SAMPLE_PRESCRIPTIONS  # noqa: E402
+from sample_translations import PRECACHED_TRANSLATIONS  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("pue.server")
@@ -75,7 +76,20 @@ def _strip_id(doc: Dict[str, Any]) -> Dict[str, Any]:
 async def _seed_samples():
     for s in SAMPLE_PRESCRIPTIONS:
         existing = await rx_collection.find_one({"id": s["id"]})
+        precached = PRECACHED_TRANSLATIONS.get(s["id"], {})
+        translations = {"en": s["analysis"], **precached}
         if existing:
+            # Make sure pre-cached translations are present (helps after pulling new code)
+            existing_clean = _strip_id(existing)
+            existing_translations = existing_clean.get("translations") or {}
+            missing = {k: v for k, v in translations.items() if k not in existing_translations}
+            if missing:
+                merged = {**existing_translations, **missing}
+                await rx_collection.update_one(
+                    {"id": s["id"]},
+                    {"$set": {"translations": serialize_for_mongo(merged), "updated_at": _now().isoformat()}},
+                )
+                logger.info("Patched sample %s with %d new pre-cached translations", s["id"], len(missing))
             continue
         doc = {
             "id": s["id"],
@@ -87,13 +101,13 @@ async def _seed_samples():
             "image_b64_thumb": None,
             "base_language": s.get("base_language", "en"),
             "analysis": s["analysis"],
-            "translations": {"en": s["analysis"]},  # base lang already cached
+            "translations": translations,
             "chat_history": [],
             "created_at": _now(),
             "updated_at": _now(),
         }
         await rx_collection.insert_one(serialize_for_mongo(doc))
-        logger.info("Seeded sample %s", s["id"])
+        logger.info("Seeded sample %s with %d translations", s["id"], len(translations))
 
 
 @app.on_event("startup")
