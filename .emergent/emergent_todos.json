@@ -1,0 +1,46 @@
+[
+  {
+    "content": "Phase 1: Get Gemini 2.5 Pro integration playbook + Emergent LLM Key",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 1: Create test_core.py with vision OCR + structured JSON + multilingual + Q&A",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 1: Run POC and iterate until all 5 user stories pass",
+    "status": "in_progress"
+  },
+  {
+    "content": "Phase 2: Get design guidelines from design_agent",
+    "status": "pending"
+  },
+  {
+    "content": "Phase 2: Build backend (analyze/translate/chat/list endpoints)",
+    "status": "pending"
+  },
+  {
+    "content": "Phase 2: Build frontend (Landing, Analyze, Detail pages with voice + chat)",
+    "status": "pending"
+  },
+  {
+    "content": "Phase 2: All Phase 2 user stories covered end-to-end",
+    "status": "pending"
+  },
+  {
+    "content": "Phase 2: End-to-end testing with testing_agent_v3",
+    "status": "pending"
+  },
+  {
+    "content": "Phase 3: Add Google OAuth (Emergent Managed) + user data isolation",
+    "status": "pending"
+  },
+  {
+    "content": "Phase 3: Test auth + protected routes",
+    "status": "pending"
+  },
+  {
+    "content": "Phase 4: Sample Rx gallery + polish + deployment readiness",
+    "status": "pending"
+  }
+]
