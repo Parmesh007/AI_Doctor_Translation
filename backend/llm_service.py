@@ -1,23 +1,22 @@
 """LLM service for Patient Understanding Engine.
 
-Uses Gemini (via emergentintegrations / litellm) to:
+Uses the official Gemini SDK to:
   - Extract structured prescription JSON from image OR text
   - Translate analysis JSON to any of 10 Indian languages
   - Answer follow-up questions grounded in extracted JSON
 
-Quota-aware: aggressive retries on 429/503, prefers gemini-2.5-flash by default
-(20 req/day on free Gemini direct key, no limit on topped-up Emergent key).
+Quota-aware: retries on 429/503-like failures, prefers gemini-2.5-flash by default.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
-import uuid
 import logging
 from typing import Any, Dict, Optional
 
-from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+import google.generativeai as genai
 
 from prompts import EXTRACT_SYS_PROMPT, TRANSLATE_SYS_PROMPT, CHAT_SYS_PROMPT
 
@@ -60,20 +59,53 @@ def _safe_json(s: str) -> Dict[str, Any]:
         raise
 
 
-def _new_chat(system: str) -> LlmChat:
+def _configure_client() -> None:
     if not LLM_KEY:
         raise RuntimeError("LLM key missing (GEMINI_API_KEY or EMERGENT_LLM_KEY)")
-    return LlmChat(
-        api_key=LLM_KEY,
-        session_id=f"pue-{uuid.uuid4()}",
-        system_message=system,
-    ).with_model("gemini", GEMINI_MODEL)
+    genai.configure(api_key=LLM_KEY)
 
 
-async def _send_with_retry(chat: LlmChat, msg: UserMessage, *, attempts: int = 3, base: int = 3) -> str:
+def _extract_response_text(resp: Any) -> str:
+    text = (getattr(resp, "text", None) or "").strip()
+    if text:
+        return text
+    candidates = getattr(resp, "candidates", None) or []
+    chunks: list[str] = []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            part_text = getattr(part, "text", None)
+            if part_text:
+                chunks.append(part_text)
+    return "\n".join(chunks).strip()
+
+
+def _generate_once(system: str, prompt: str, image_base64: Optional[str] = None) -> str:
+    _configure_client()
+    model = genai.GenerativeModel(model_name=GEMINI_MODEL, system_instruction=system)
+    if image_base64:
+        b64 = image_base64.split(",", 1)[-1] if "," in image_base64[:64] else image_base64
+        image_bytes = base64.b64decode(b64)
+        content = [
+            {"text": prompt},
+            {"mime_type": "image/jpeg", "data": image_bytes},
+        ]
+    else:
+        content = prompt
+    resp = model.generate_content(content)
+    text = _extract_response_text(resp)
+    if not text:
+        raise RuntimeError("Gemini returned an empty response.")
+    return text
+
+
+async def _send_with_retry(
+    system: str, prompt: str, *, image_base64: Optional[str] = None, attempts: int = 3, base: int = 3
+) -> str:
     for i in range(attempts):
         try:
-            return await chat.send_message(msg)
+            return await asyncio.to_thread(_generate_once, system, prompt, image_base64)
         except Exception as e:
             err = str(e)
             transient = any(t in err for t in ("503", "UNAVAILABLE", "overloaded", "RateLimit", "timeout"))
@@ -91,12 +123,11 @@ async def _send_with_retry(chat: LlmChat, msg: UserMessage, *, attempts: int = 3
 
 
 async def extract_from_image(image_base64: str) -> Dict[str, Any]:
-    chat = _new_chat(EXTRACT_SYS_PROMPT)
-    msg = UserMessage(
-        text="Extract the structured patient-friendly JSON for this Indian prescription image. JSON only, no commentary.",
-        file_contents=[ImageContent(image_base64=image_base64)],
+    raw = await _send_with_retry(
+        EXTRACT_SYS_PROMPT,
+        "Extract the structured patient-friendly JSON for this Indian prescription image. JSON only, no commentary.",
+        image_base64=image_base64,
     )
-    raw = await _send_with_retry(chat, msg)
     data = _safe_json(raw)
     if data.get("unreadable") and not (data.get("medicines") or []):
         raise LLMUnreadableError("Prescription image is unreadable or empty.")
@@ -104,11 +135,7 @@ async def extract_from_image(image_base64: str) -> Dict[str, Any]:
 
 
 async def extract_from_text(text: str) -> Dict[str, Any]:
-    chat = _new_chat(EXTRACT_SYS_PROMPT)
-    raw = await _send_with_retry(
-        chat,
-        UserMessage(text=f"Prescription text:\n\n{text.strip()}\n\nReturn the JSON only."),
-    )
+    raw = await _send_with_retry(EXTRACT_SYS_PROMPT, f"Prescription text:\n\n{text.strip()}\n\nReturn the JSON only.")
     data = _safe_json(raw)
     if not (data.get("medicines") or []):
         raise LLMUnreadableError("Could not extract any medicine from the text.")
@@ -116,15 +143,12 @@ async def extract_from_text(text: str) -> Dict[str, Any]:
 
 
 async def translate_analysis(analysis: Dict[str, Any], lang_code: str, lang_name: str) -> Dict[str, Any]:
-    chat = _new_chat(TRANSLATE_SYS_PROMPT)
     raw = await _send_with_retry(
-        chat,
-        UserMessage(
-            text=(
-                f"Target language: {lang_name} (code: {lang_code}).\n\n"
-                "Translate the JSON below. Return JSON only, same schema, same keys.\n\n"
-                + json.dumps(analysis, ensure_ascii=False)
-            )
+        TRANSLATE_SYS_PROMPT,
+        (
+            f"Target language: {lang_name} (code: {lang_code}).\n\n"
+            "Translate the JSON below. Return JSON only, same schema, same keys.\n\n"
+            + json.dumps(analysis, ensure_ascii=False)
         ),
     )
     return _safe_json(raw)
@@ -137,7 +161,6 @@ async def answer_question(
     lang_name: str,
     history: Optional[list] = None,
 ) -> str:
-    chat = _new_chat(CHAT_SYS_PROMPT)
     history_text = ""
     if history:
         for turn in history[-6:]:
@@ -152,4 +175,4 @@ async def answer_question(
         "Answer concisely (max 5 short sentences) in the requested language. "
         "Only use facts from PRESCRIPTION_JSON. If unknown, say so and suggest asking the doctor."
     )
-    return (await _send_with_retry(chat, UserMessage(text=prompt))).strip()
+    return (await _send_with_retry(CHAT_SYS_PROMPT, prompt)).strip()
