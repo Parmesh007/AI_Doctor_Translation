@@ -27,12 +27,15 @@ load_dotenv(ROOT / "backend" / ".env")
 from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent  # noqa: E402
 
 # -------- Config --------
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY")
-if not EMERGENT_LLM_KEY:
-    print("FATAL: EMERGENT_LLM_KEY missing in /app/backend/.env")
+LLM_KEY = GEMINI_API_KEY or EMERGENT_LLM_KEY
+if not LLM_KEY:
+    print("FATAL: GEMINI_API_KEY or EMERGENT_LLM_KEY missing in /app/backend/.env")
     sys.exit(1)
+print(f"Using key: {'GEMINI_API_KEY (direct)' if GEMINI_API_KEY else 'EMERGENT_LLM_KEY'}")
 
-GEMINI_MODEL = "gemini-2.5-pro"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 SAMPLE_IMG = ROOT / "tests" / "poc_assets" / "rx_sample.jpg"
 
 LANGS = {
@@ -128,10 +131,27 @@ def _safe_json(s: str):
 
 def new_chat(system: str) -> LlmChat:
     return LlmChat(
-        api_key=EMERGENT_LLM_KEY,
+        api_key=LLM_KEY,
         session_id=f"poc-{uuid.uuid4()}",
         system_message=system,
     ).with_model("gemini", GEMINI_MODEL)
+
+
+async def send_with_retry(chat: LlmChat, msg: UserMessage, *, attempts: int = 8) -> str:
+    """Retry on transient 429/503 with exponential backoff (heavy retries for free-tier RPM caps)."""
+    delay = 8
+    for i in range(attempts):
+        try:
+            return await chat.send_message(msg)
+        except Exception as e:
+            err = str(e)
+            transient = ("503" in err) or ("UNAVAILABLE" in err) or ("429" in err) or ("RESOURCE_EXHAUSTED" in err) or ("RateLimit" in err) or ("overloaded" in err.lower())
+            if not transient or i == attempts - 1:
+                raise
+            wait = min(delay * (2 ** i), 90)
+            print(f"   [retry {i+1}/{attempts}] transient error, waiting {wait}s ...")
+            await asyncio.sleep(wait)
+    raise RuntimeError("unreachable")
 
 
 # -------- Test stages --------
@@ -146,7 +166,7 @@ async def stage_extract_from_image() -> dict:
         text="Extract the structured JSON for this Indian prescription image. Output JSON only.",
         file_contents=[ImageContent(image_base64=b64)],
     )
-    raw = await chat.send_message(msg)
+    raw = await send_with_retry(chat, msg)
     data = _safe_json(raw)
 
     meds = data.get("medicines") or []
@@ -176,7 +196,7 @@ Rx:
 4) Cap. AZITHROMYCIN 500 mg - 1-0-0 x 3 days (antibiotic, take 1 hour before food)
 Advice: Drink warm fluids, rest, steam inhalation 2x a day. Avoid cold drinks."""
     chat = new_chat(EXTRACT_SYS_PROMPT)
-    raw = await chat.send_message(UserMessage(text=f"Prescription text:\n\n{typed_rx}\n\nReturn JSON only."))
+    raw = await send_with_retry(chat, UserMessage(text=f"Prescription text:\n\n{typed_rx}\n\nReturn JSON only."))
     data = _safe_json(raw)
     meds = data.get("medicines") or []
     assert len(meds) >= 4, f"Expected 4 meds, got {len(meds)}"
@@ -190,7 +210,7 @@ Advice: Drink warm fluids, rest, steam inhalation 2x a day. Avoid cold drinks.""
 async def stage_translate(data: dict, lang_code: str, lang_name: str) -> dict:
     print(f"\n[3/5] Translate analysis JSON to {lang_name} ({lang_code}) ...")
     chat = new_chat(TRANSLATE_SYS_PROMPT)
-    raw = await chat.send_message(UserMessage(
+    raw = await send_with_retry(chat, UserMessage(
         text=(f"Target language: {lang_name} ({lang_code}).\n\n"
               "Translate the JSON below. Output JSON only.\n\n"
               + json.dumps(data, ensure_ascii=False))
@@ -219,7 +239,7 @@ async def stage_followup_qa(data: dict, lang_code: str, lang_name: str) -> None:
     chat = new_chat(CHAT_SYS_PROMPT)
     ctx = json.dumps(data, ensure_ascii=False)
     for q in questions:
-        ans = await chat.send_message(UserMessage(text=(
+        ans = await send_with_retry(chat, UserMessage(text=(
             f"PRESCRIPTION_JSON:\n{ctx}\n\nLANGUAGE: {lang_name} ({lang_code})\nQUESTION: {q}\n\nAnswer concisely."
         )))
         ans_clean = ans.strip().replace("\n", " ")
@@ -248,11 +268,17 @@ async def main():
     print("=" * 70)
 
     img_data = await stage_extract_from_image()
+    await asyncio.sleep(8)
     txt_data = await stage_extract_from_text()
+    await asyncio.sleep(8)
     hi_data  = await stage_translate(img_data, "hi", LANGS["hi"])
+    await asyncio.sleep(8)
     ta_data  = await stage_translate(txt_data, "ta", LANGS["ta"])
+    await asyncio.sleep(8)
     await stage_followup_qa(img_data, "en", LANGS["en"])
+    await asyncio.sleep(8)
     await stage_followup_qa(img_data, "hi", LANGS["hi"])
+    await asyncio.sleep(2)
     await stage_risk_only_check(img_data)
 
     print("\n" + "=" * 70)
