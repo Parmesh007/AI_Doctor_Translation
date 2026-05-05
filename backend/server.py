@@ -1,89 +1,315 @@
-from fastapi import FastAPI, APIRouter
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
+"""FastAPI server for Patient Understanding Engine."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+import os
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
+from dotenv import load_dotenv
+from fastapi import APIRouter, FastAPI, HTTPException, Query
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel
+from starlette.middleware.cors import CORSMiddleware
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+from db_utils import deserialize_from_mongo, serialize_for_mongo  # noqa: E402
+from languages import LANGUAGES, VALID_CODES, get_lang  # noqa: E402
+from llm_service import (  # noqa: E402
+    LLMQuotaError,
+    LLMUnreadableError,
+    answer_question,
+    extract_from_image,
+    extract_from_text,
+    translate_analysis,
+)
+from models import AnalyzeRequest, ChatRequest, TranslateRequest  # noqa: E402
+from sample_data import SAMPLE_PRESCRIPTIONS  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("pue.server")
+
+# --- DB ---
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
+rx_collection = db["prescriptions"]
 
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+# --- App ---
+app = FastAPI(title="Patient Understanding Engine")
+api = APIRouter(prefix="/api")
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+def _summary(rx: Dict[str, Any]) -> Dict[str, Any]:
+    a = rx.get("analysis", {}) or {}
+    return {
+        "id": rx["id"],
+        "title": rx.get("title"),
+        "base_language": rx.get("base_language", "en"),
+        "raw_input_type": rx.get("raw_input_type", "text"),
+        "medicine_count": len(a.get("medicines") or []),
+        "risk_count": len(a.get("risks") or []),
+        "is_sample": bool(rx.get("is_sample")),
+        "created_at": rx.get("created_at"),
+    }
+
+
+def _strip_id(doc: Dict[str, Any]) -> Dict[str, Any]:
+    if not doc:
+        return doc
+    doc = {k: v for k, v in doc.items() if k != "_id"}
+    return deserialize_from_mongo(doc)
+
+
+async def _seed_samples():
+    for s in SAMPLE_PRESCRIPTIONS:
+        existing = await rx_collection.find_one({"id": s["id"]})
+        if existing:
+            continue
+        doc = {
+            "id": s["id"],
+            "title": s["title"],
+            "user_id": None,
+            "is_sample": True,
+            "raw_input_type": s.get("raw_input_type", "text"),
+            "original_text": s.get("original_text"),
+            "image_b64_thumb": None,
+            "base_language": s.get("base_language", "en"),
+            "analysis": s["analysis"],
+            "translations": {"en": s["analysis"]},  # base lang already cached
+            "chat_history": [],
+            "created_at": _now(),
+            "updated_at": _now(),
+        }
+        await rx_collection.insert_one(serialize_for_mongo(doc))
+        logger.info("Seeded sample %s", s["id"])
+
+
+@app.on_event("startup")
+async def on_startup():
+    try:
+        await rx_collection.create_index("id", unique=True)
+        await rx_collection.create_index("created_at")
+        await rx_collection.create_index("is_sample")
+        await _seed_samples()
+        logger.info("DB ready, %s samples", len(SAMPLE_PRESCRIPTIONS))
+    except Exception as e:
+        logger.error("startup error: %s", e)
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    client.close()
+
+
+# ---------------- Endpoints ----------------
+
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"app": "Patient Understanding Engine", "status": "ok"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+@api.get("/health")
+async def health():
+    try:
+        await db.command("ping")
+    except Exception as e:
+        raise HTTPException(503, f"db unreachable: {e}")
+    return {"status": "ok", "time": _now().isoformat()}
 
-# Include the router in the main app
-app.include_router(api_router)
 
+@api.get("/languages")
+async def list_languages():
+    return {"languages": LANGUAGES}
+
+
+@api.get("/samples")
+async def list_samples():
+    docs = await rx_collection.find({"is_sample": True}).sort("id", 1).to_list(100)
+    return {"items": [_summary(_strip_id(d)) for d in docs]}
+
+
+@api.post("/prescriptions/analyze")
+async def analyze(req: AnalyzeRequest):
+    if (not req.image_base64) and (not (req.text or "").strip()):
+        raise HTTPException(400, "Provide either image_base64 or text.")
+    if req.language not in VALID_CODES:
+        raise HTTPException(400, f"Unsupported language: {req.language}")
+
+    raw_type = "image" if req.image_base64 else "text"
+    try:
+        if req.image_base64:
+            # Strip data URL prefix if present
+            b64 = req.image_base64.split(",", 1)[-1] if "," in req.image_base64[:64] else req.image_base64
+            analysis = await extract_from_image(b64)
+            thumb = b64[:200000] if len(b64) <= 400000 else b64[:200000]  # store small thumb
+        else:
+            analysis = await extract_from_text(req.text or "")
+            thumb = None
+    except LLMUnreadableError as e:
+        raise HTTPException(422, f"Could not read prescription: {e}")
+    except LLMQuotaError:
+        raise HTTPException(429, "AI service is rate-limited right now. Please try a sample prescription, or try again later.")
+    except Exception as e:
+        logger.exception("analyze failed")
+        raise HTTPException(500, f"Analysis failed: {e}")
+
+    rx_id = str(uuid.uuid4())
+    title = req.title or _auto_title(analysis)
+    translations = {"en": analysis} if req.language == "en" else {"en": analysis}
+    if req.language != "en":
+        try:
+            lang = get_lang(req.language)
+            translated = await translate_analysis(analysis, req.language, lang["name"])
+            translations[req.language] = translated
+        except LLMQuotaError:
+            pass  # fallback to English; user can re-translate later
+        except Exception as e:
+            logger.warning("initial translate failed: %s", e)
+
+    doc = {
+        "id": rx_id,
+        "title": title,
+        "user_id": None,
+        "is_sample": False,
+        "raw_input_type": raw_type,
+        "original_text": req.text,
+        "image_b64_thumb": thumb,
+        "base_language": "en",
+        "analysis": analysis,
+        "translations": translations,
+        "chat_history": [],
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    await rx_collection.insert_one(serialize_for_mongo(doc))
+    return _strip_id(doc)
+
+
+@api.post("/prescriptions/{rx_id}/translate")
+async def translate(rx_id: str, req: TranslateRequest):
+    if req.language not in VALID_CODES:
+        raise HTTPException(400, f"Unsupported language: {req.language}")
+    doc = await rx_collection.find_one({"id": rx_id})
+    if not doc:
+        raise HTTPException(404, "Prescription not found")
+    doc = _strip_id(doc)
+    cached = (doc.get("translations") or {}).get(req.language)
+    if cached:
+        return {"language": req.language, "analysis": cached, "cached": True}
+    base = doc.get("analysis") or {}
+    try:
+        lang = get_lang(req.language)
+        translated = await translate_analysis(base, req.language, lang["name"])
+    except LLMQuotaError:
+        raise HTTPException(429, "Translation rate-limited. Sample prescriptions support all languages — try those, or wait and retry.")
+    except Exception as e:
+        logger.exception("translate failed")
+        raise HTTPException(500, f"Translation failed: {e}")
+    await rx_collection.update_one(
+        {"id": rx_id},
+        {
+            "$set": {
+                f"translations.{req.language}": serialize_for_mongo(translated),
+                "updated_at": _now().isoformat(),
+            }
+        },
+    )
+    return {"language": req.language, "analysis": translated, "cached": False}
+
+
+@api.post("/prescriptions/{rx_id}/chat")
+async def chat(rx_id: str, req: ChatRequest):
+    if not req.question.strip():
+        raise HTTPException(400, "Empty question")
+    if req.language not in VALID_CODES:
+        raise HTTPException(400, f"Unsupported language: {req.language}")
+    doc = await rx_collection.find_one({"id": rx_id})
+    if not doc:
+        raise HTTPException(404, "Prescription not found")
+    doc = _strip_id(doc)
+    base = (doc.get("translations") or {}).get("en") or doc.get("analysis") or {}
+    history = doc.get("chat_history") or []
+    try:
+        lang = get_lang(req.language)
+        answer = await answer_question(base, req.question, req.language, lang["name"], history=history)
+    except LLMQuotaError:
+        raise HTTPException(429, "AI is busy. Please wait a moment and try again.")
+    except Exception as e:
+        logger.exception("chat failed")
+        raise HTTPException(500, f"Chat failed: {e}")
+    now_iso = _now().isoformat()
+    new_turns = [
+        {"role": "user", "content": req.question, "language": req.language, "ts": now_iso},
+        {"role": "assistant", "content": answer, "language": req.language, "ts": now_iso},
+    ]
+    await rx_collection.update_one(
+        {"id": rx_id},
+        {"$push": {"chat_history": {"$each": new_turns}}, "$set": {"updated_at": now_iso}},
+    )
+    return {"answer": answer, "history": history + new_turns}
+
+
+@api.get("/prescriptions")
+async def list_prescriptions(limit: int = Query(20, ge=1, le=100), include_samples: bool = True):
+    q: Dict[str, Any] = {}
+    if not include_samples:
+        q["is_sample"] = False
+    docs = await rx_collection.find(q).sort("created_at", -1).limit(limit).to_list(limit)
+    return {"items": [_summary(_strip_id(d)) for d in docs]}
+
+
+@api.get("/prescriptions/{rx_id}")
+async def get_prescription(rx_id: str):
+    doc = await rx_collection.find_one({"id": rx_id})
+    if not doc:
+        raise HTTPException(404, "Prescription not found")
+    return _strip_id(doc)
+
+
+@api.delete("/prescriptions/{rx_id}")
+async def delete_prescription(rx_id: str):
+    doc = await rx_collection.find_one({"id": rx_id})
+    if not doc:
+        raise HTTPException(404, "Prescription not found")
+    if doc.get("is_sample"):
+        raise HTTPException(400, "Cannot delete sample prescriptions")
+    await rx_collection.delete_one({"id": rx_id})
+    return {"deleted": True}
+
+
+def _auto_title(analysis: Dict[str, Any]) -> str:
+    name = (analysis.get("patient") or {}).get("name")
+    dx = analysis.get("diagnosis") or []
+    bits: List[str] = []
+    if name:
+        bits.append(name)
+    if dx:
+        bits.append(" / ".join(dx[:2]))
+    if not bits:
+        meds = analysis.get("medicines") or []
+        if meds:
+            bits.append("Rx: " + ", ".join(m.get("name", "") for m in meds[:3]))
+    return (" — ".join(bits))[:120] or "Prescription"
+
+
+# Wire up
+app.include_router(api)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
